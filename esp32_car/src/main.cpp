@@ -189,10 +189,13 @@ static void wsHandle(uint8_t *payload, size_t len) {
     String s = "";
     for (size_t i = 0; i < len; i++) s += (char)payload[i];
 
+    /* 调试：把原始报文回显到 TCP 上位机 */
+    if (client.connected()) client.println(String("$WSIN: ") + s);
+
     /* {"type":"cmd","thr":..,"steer":..} */
     if (s.indexOf("\"type\":\"cmd\"") >= 0) {
-        float thrF   = getNumAfter(s, "\"thr\"");
-        float steerF = getNumAfter(s, "\"steer\"");
+        float thrF   = getNumAfter(s, "\"thr\":");
+        float steerF = getNumAfter(s, "\"steer\":");
         int thr   = isnan(thrF)   ? 0 : (int)thrF;
         int steer = isnan(steerF) ? 0 : (int)steerF;
         thrCmd   = (float)clampf((float)thr,   -100.0f, 100.0f) / 100.0f * dmax;
@@ -215,7 +218,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
 
     /* {"type":"mode","mode":0|1} */
     if (s.indexOf("\"type\":\"mode\"") >= 0) {
-        float mf = getNumAfter(s, "\"mode\"");
+        float mf = getNumAfter(s, "\"mode\":");
         int m = isnan(mf) ? 0 : (int)mf;
         if (m == 1) {
             /* 进入 NORMAL 前清零，防 CALIB 期间攒的旧指令冲出 */
@@ -246,12 +249,12 @@ static void wsHandle(uint8_t *payload, size_t len) {
     /* {"type":"param","kp":..,"deadband":..,"smax":..,"dmax":..,"smin":..,"watchdog":..} */
     if (s.indexOf("\"type\":\"param\"") >= 0) {
         float v;
-        v = getNumAfter(s, "\"kp\"");         if (!isnan(v)) kp       = clampf(v, 0.0f, 3.0f);
-        v = getNumAfter(s, "\"deadband\"");   if (!isnan(v)) deadband = clampf(v, 0.0f, 15.0f);
-        v = getNumAfter(s, "\"smax\"");       if (!isnan(v)) smax     = clampf(v, 5.0f, 100.0f);
-        v = getNumAfter(s, "\"dmax\"");       if (!isnan(v)) dmax     = clampf(v, 5.0f, 100.0f);
-        v = getNumAfter(s, "\"smin\"");       if (!isnan(v)) smin     = clampf(v, 0.0f, 30.0f);
-        v = getNumAfter(s, "\"watchdog\"");   if (!isnan(v)) watchdogMs = (uint32_t)clampf(v, 100.0f, 2000.0f);
+        v = getNumAfter(s, "\"kp\":");         if (!isnan(v)) kp       = clampf(v, 0.0f, 3.0f);
+        v = getNumAfter(s, "\"deadband\":");   if (!isnan(v)) deadband = clampf(v, 0.0f, 15.0f);
+        v = getNumAfter(s, "\"smax\":");       if (!isnan(v)) smax     = clampf(v, 5.0f, 100.0f);
+        v = getNumAfter(s, "\"dmax\":");       if (!isnan(v)) dmax     = clampf(v, 5.0f, 100.0f);
+        v = getNumAfter(s, "\"smin\":");       if (!isnan(v)) smin     = clampf(v, 0.0f, 30.0f);
+        v = getNumAfter(s, "\"watchdog\":");   if (!isnan(v)) watchdogMs = (uint32_t)clampf(v, 100.0f, 2000.0f);
         /* 存 Flash */
         prefs.putFloat("kp", kp);
         prefs.putFloat("db", deadband);
