@@ -174,6 +174,15 @@ static void pushStatus() {
     wsServer.broadcastTXT(buf);
 }
 
+/* 鲁棒 JSON 数字提取：找 key，跳过 key 本身、冒号、空格，再读数字 */
+static float getNumAfter(const String &s, const char *key) {
+    int i = s.indexOf(key);
+    if (i < 0) return NAN;
+    i += (int)strlen(key);
+    while (i < (int)s.length() && (s[i] == ' ' || s[i] == ':' || s[i] == '\t')) i++;
+    return atof(s.c_str() + i);
+}
+
 /* ========== WebSocket 消息处理 ========== */
 static void wsHandle(uint8_t *payload, size_t len) {
     /* 极简 JSON 解析：找关键字后面的数字 */
@@ -182,11 +191,10 @@ static void wsHandle(uint8_t *payload, size_t len) {
 
     /* {"type":"cmd","thr":..,"steer":..} */
     if (s.indexOf("\"type\":\"cmd\"") >= 0) {
-        int thr = 0, steer = 0;
-        int ti = s.indexOf("\"thr\":");
-        int si = s.indexOf("\"steer\":");
-        if (ti >= 0) thr = atoi(s.c_str() + ti + 6);
-        if (si >= 0) steer = atoi(s.c_str() + si + 8);
+        float thrF   = getNumAfter(s, "\"thr\"");
+        float steerF = getNumAfter(s, "\"steer\"");
+        int thr   = isnan(thrF)   ? 0 : (int)thrF;
+        int steer = isnan(steerF) ? 0 : (int)steerF;
         thrCmd   = (float)clampf((float)thr,   -100.0f, 100.0f) / 100.0f * dmax;
         normTgt  = (int32_t)clampf((float)steer, -100.0f, 100.0f);
         /* 非零指令才更新控制源与时间戳（零指令不抢 TCP） */
@@ -207,8 +215,8 @@ static void wsHandle(uint8_t *payload, size_t len) {
 
     /* {"type":"mode","mode":0|1} */
     if (s.indexOf("\"type\":\"mode\"") >= 0) {
-        int mi = s.indexOf("\"mode\":");
-        int m = (mi >= 0) ? atoi(s.c_str() + mi + 6) : 0;
+        float mf = getNumAfter(s, "\"mode\"");
+        int m = isnan(mf) ? 0 : (int)mf;
         if (m == 1) {
             /* 进入 NORMAL 前清零，防 CALIB 期间攒的旧指令冲出 */
             thrCmd = 0;
@@ -237,18 +245,13 @@ static void wsHandle(uint8_t *payload, size_t len) {
 
     /* {"type":"param","kp":..,"deadband":..,"smax":..,"dmax":..,"smin":..,"watchdog":..} */
     if (s.indexOf("\"type\":\"param\"") >= 0) {
-        int kpi = s.indexOf("\"kp\":");
-        int di  = s.indexOf("\"deadband\":");
-        int smi = s.indexOf("\"smax\":");
-        int dmi = s.indexOf("\"dmax\":");
-        int smni= s.indexOf("\"smin\":");
-        int wi  = s.indexOf("\"watchdog\":");
-        if (kpi >= 0)  kp         = clampf(atof(s.c_str() + kpi + 6),    0.0f,   3.0f);
-        if (di  >= 0)  deadband   = clampf(atof(s.c_str() + di + 10),    0.0f,  15.0f);
-        if (smi >= 0)  smax       = clampf(atof(s.c_str() + smi + 6),    5.0f, 100.0f);
-        if (dmi >= 0)  dmax       = clampf(atof(s.c_str() + dmi + 6),    5.0f, 100.0f);
-        if (smni>= 0)  smin       = clampf(atof(s.c_str() + smni + 6),   0.0f,  30.0f);
-        if (wi  >= 0)  watchdogMs = (uint32_t)clampf(atof(s.c_str() + wi + 11), 100.0f, 2000.0f);
+        float v;
+        v = getNumAfter(s, "\"kp\"");         if (!isnan(v)) kp       = clampf(v, 0.0f, 3.0f);
+        v = getNumAfter(s, "\"deadband\"");   if (!isnan(v)) deadband = clampf(v, 0.0f, 15.0f);
+        v = getNumAfter(s, "\"smax\"");       if (!isnan(v)) smax     = clampf(v, 5.0f, 100.0f);
+        v = getNumAfter(s, "\"dmax\"");       if (!isnan(v)) dmax     = clampf(v, 5.0f, 100.0f);
+        v = getNumAfter(s, "\"smin\"");       if (!isnan(v)) smin     = clampf(v, 0.0f, 30.0f);
+        v = getNumAfter(s, "\"watchdog\"");   if (!isnan(v)) watchdogMs = (uint32_t)clampf(v, 100.0f, 2000.0f);
         /* 存 Flash */
         prefs.putFloat("kp", kp);
         prefs.putFloat("db", deadband);
