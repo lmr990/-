@@ -31,15 +31,17 @@
 
 /* ========== 运行时状态 ========== */
 static int32_t potL = DEF_POT_L, potC = DEF_POT_C, potR = DEF_POT_R;
-static float   kp         = 0.6f;
-static float   deadband   = 3.0f;     /* % */
-static float   smax       = 40.0f;   /* % */
-static float   dmax       = 40.0f;   /* % */
-static float   smin       = 8.0f;    /* % */
+static float   kp         = 0.9f;      /* P 增益 */
+static float   kd         = 0.06f;     /* D 增益（输出% / (位置%/秒)） */
+static float   deadband   = 1.5f;      /* 死区 % */
+static float   smax       = 65.0f;     /* 转向最大输出 % */
+static float   dmax       = 40.0f;     /* 驱动最大输出 % */
+static float   smin       = 22.0f;     /* 转向最小有效输出 %（克服静摩擦） */
+static int32_t targetLimit = 90;       /* 目标归一化限幅（不许到 ±100 标定极限） */
 static uint32_t watchdogMs = 400;
 
 static uint8_t  mode     = 0;          /* 0=CALIB, 1=NORMAL */
-static int32_t  normTgt  = 0;          /* -100..100 */
+static int32_t  normTgt  = 0;          /* -90..90 */
 static float    thrCmd   = 0;          /* -100..100 (web) 或 -dmax..dmax (TCP SET_DRV 后) */
 static float    drvDuty  = 0;          /* 实际输出 % */
 static float    steerOut = 0;          /* 实际输出 % */
@@ -47,6 +49,15 @@ static int32_t  potRaw   = 0;
 static int32_t  pot      = 0;          /* 滤波后 */
 static float    norm      = 0;         /* -100..100 */
 static uint8_t  fault     = 0;
+
+/* PD 与堵转保护状态 */
+static float    normVelFilt = 0;       /* D 项速度低通滤波值 */
+static float    prevNorm = 0;          /* 上一周期实际位置，算 D 项用 */
+static uint32_t prevCtrlMs = 0;        /* 上一周期时刻 */
+static uint32_t stallSinceMs = 0;      /* 堵转计时起点，0=未在堵转 */
+static float    stallNormRef = 0;      /* 堵转判定参考位置 */
+static bool     stallLocked = false;   /* 堵转锁定中 */
+static int32_t  stallLockTgt = 0;      /* 锁定时目标值 */
 
 /* 看门狗与控制源 */
 static uint32_t lastCmdMs = 0;         /* millis() 时基 */
@@ -163,14 +174,14 @@ static void pushStatus() {
         "\"spwm\":%.1f,\"dpwm\":%.1f,\"mode\":%u,\"fault\":%u,\"loopHz\":%lu,"
         "\"lastCmdMs\":%lu,\"potL\":%ld,\"potC\":%ld,\"potR\":%ld,"
         "\"calC\":%ld,\"calL\":%ld,\"calR\":%ld,\"calMsg\":\"%s\","
-        "\"kp\":%.2f,\"deadband\":%.1f,\"smax\":%.1f,\"dmax\":%.1f,"
+        "\"kp\":%.2f,\"kd\":%.3f,\"deadband\":%.1f,\"smax\":%.1f,\"dmax\":%.1f,"
         "\"smin\":%.1f,\"watchdog\":%lu}",
         (long)pot, (long)potRaw, norm, (long)normTgt, err,
         steerOut, drvDuty, mode, fault, (unsigned long)loopHz,
         (unsigned long)(millis() - lastCmdMs),
         (long)potL, (long)potC, (long)potR,
         (long)calC, (long)calL, (long)calR, calMsg.c_str(),
-        kp, deadband, smax, dmax, smin, (unsigned long)watchdogMs);
+        kp, kd, deadband, smax, dmax, smin, (unsigned long)watchdogMs);
     wsServer.broadcastTXT(buf);
 }
 
@@ -199,7 +210,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
         int thr   = isnan(thrF)   ? 0 : (int)thrF;
         int steer = isnan(steerF) ? 0 : (int)steerF;
         thrCmd   = (float)clampf((float)thr,   -100.0f, 100.0f) / 100.0f * dmax;
-        normTgt  = (int32_t)clampf((float)steer, -100.0f, 100.0f);
+        normTgt  = constrain(steer, -targetLimit, targetLimit);
         /* 非零指令才更新控制源与时间戳（零指令不抢 TCP） */
         if (thr != 0 || steer != 0) {
             lastCmdMs = millis();
@@ -250,6 +261,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
     if (s.indexOf("\"type\":\"param\"") >= 0) {
         float v;
         v = getNumAfter(s, "\"kp\":");         if (!isnan(v)) kp       = clampf(v, 0.0f, 3.0f);
+        v = getNumAfter(s, "\"kd\":");         if (!isnan(v)) kd       = clampf(v, 0.0f, 0.5f);
         v = getNumAfter(s, "\"deadband\":");   if (!isnan(v)) deadband = clampf(v, 0.0f, 15.0f);
         v = getNumAfter(s, "\"smax\":");       if (!isnan(v)) smax     = clampf(v, 5.0f, 100.0f);
         v = getNumAfter(s, "\"dmax\":");       if (!isnan(v)) dmax     = clampf(v, 5.0f, 100.0f);
@@ -257,6 +269,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
         v = getNumAfter(s, "\"watchdog\":");   if (!isnan(v)) watchdogMs = (uint32_t)clampf(v, 100.0f, 2000.0f);
         /* 存 Flash */
         prefs.putFloat("kp", kp);
+        prefs.putFloat("kd", kd);
         prefs.putFloat("db", deadband);
         prefs.putFloat("sm", smax);
         prefs.putFloat("dm", dmax);
@@ -298,14 +311,16 @@ static void parse_tcp() {
     if (strncmp(rx_line, "SET_TGT ", 8) == 0) {
         int32_t raw = atoi(rx_line + 8);
         normTgt = (int32_t)roundf(potToNorm(raw));
+        normTgt = constrain(normTgt, -targetLimit, targetLimit);
         lastCmdMs = millis();
         ctrlSrc = 2;
         return;
     }
 
-    /* SET_STEER <-100..100> */
+    /* SET_STEER <-90..90> */
     if (strncmp(rx_line, "SET_STEER ", 10) == 0) {
         normTgt = (int32_t)clampf(atof(rx_line + 10), -100.0f, 100.0f);
+        normTgt = constrain(normTgt, -targetLimit, targetLimit);
         lastCmdMs = millis();
         ctrlSrc = 2;
         return;
@@ -431,6 +446,7 @@ canvas{width:100%;height:64px;display:block}
   <canvas id="chart" width="640" height="128"></canvas></div>
  <div class="card"><div class="lab">参数（改完自动保存到 Flash）</div>
   <div class="param"><span>kp</span><input id="p_kp" type="number" step="0.05"></div>
+  <div class="param"><span>kd</span><input id="p_kd" type="number" step="0.01"></div>
   <div class="param"><span>死区 %</span><input id="p_deadband" type="number" step="0.5"></div>
   <div class="param"><span>转向输出上限 %</span><input id="p_smax" type="number"></div>
   <div class="param"><span>驱动输出上限 %</span><input id="p_dmax" type="number"></div>
@@ -496,10 +512,10 @@ $('calReset').onclick=()=>{cal={C:-1,L:-1,R:-1};renderSteps()};
 $('calSave').onclick=()=>send({type:'calib_save'});
 renderSteps();
 
-['kp','deadband','smax','dmax','smin','watchdog'].forEach(k=>{
+['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(k=>{
  $('p_'+k).addEventListener('change',()=>{
   const o={type:'param'};
-  ['kp','deadband','smax','dmax','smin','watchdog'].forEach(x=>o[x]=parseFloat($('p_'+x).value));
+  ['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(x=>o[x]=parseFloat($('p_'+x).value));
   send(o);});});
 
 const hist=[];
@@ -523,7 +539,7 @@ function render(s){mode=s.mode;
   cal={C:s.calC,L:s.calL,R:s.calR};renderSteps();}
  $('calMsg').textContent=s.calMsg||'';
  if(!paramsLoaded){paramsLoaded=true;
-  ['kp','deadband','smax','dmax','smin','watchdog'].forEach(k=>$('p_'+k).value=s[k]);}
+  ['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(k=>$('p_'+k).value=s[k]);}
  hist.push(s.err);if(hist.length>90)hist.shift();
  const c=$('chart'),x=c.getContext('2d');
  x.clearRect(0,0,640,128);x.strokeStyle='#4a90d9';x.lineWidth=3;x.beginPath();
@@ -557,12 +573,34 @@ void setup() {
     potL = prefs.getInt("L", DEF_POT_L);
     potC = prefs.getInt("C", DEF_POT_C);
     potR = prefs.getInt("R", DEF_POT_R);
-    kp         = prefs.getFloat("kp", 0.6f);
-    deadband   = prefs.getFloat("db", 3.0f);
-    smax       = prefs.getFloat("sm", 40.0f);
-    dmax       = prefs.getFloat("dm", 40.0f);
-    smin       = prefs.getFloat("si", 8.0f);
-    watchdogMs = prefs.getUInt("wd", 400);
+
+    /* 参数版本号：pv!=2 时强制重置控制参数为新默认（保留 L/C/R 标定） */
+    uint8_t pv = prefs.getUChar("pv", 0);
+    if (pv != 2) {
+        kp       = 0.9f;
+        kd       = 0.06f;
+        deadband = 1.5f;
+        smax     = 65.0f;
+        dmax     = 40.0f;
+        smin     = 22.0f;
+        watchdogMs = 400;
+        prefs.putFloat("kp", kp);
+        prefs.putFloat("kd", kd);
+        prefs.putFloat("db", deadband);
+        prefs.putFloat("sm", smax);
+        prefs.putFloat("dm", dmax);
+        prefs.putFloat("si", smin);
+        prefs.putUInt("wd", watchdogMs);
+        prefs.putUChar("pv", 2);
+    } else {
+        kp         = prefs.getFloat("kp", 0.9f);
+        kd         = prefs.getFloat("kd", 0.06f);
+        deadband   = prefs.getFloat("db", 1.5f);
+        smax       = prefs.getFloat("sm", 65.0f);
+        dmax       = prefs.getFloat("dm", 40.0f);
+        smin       = prefs.getFloat("si", 22.0f);
+        watchdogMs = prefs.getUInt("wd", 400);
+    }
 
     /* WiFi AP */
     WiFi.softAP("CarBridge", "12345678");
@@ -617,8 +655,8 @@ void loop() {
 
     norm = potToNorm(pot);
 
-    /* 故障：只看断线 */
-    fault = (pot < 10 || pot > 4085) ? 1 : 0;
+    /* 故障：只判真正的断线/顶格（电位器右极限接近满量程时不误伤） */
+    fault = (pot < 10 || pot > 4092) ? 1 : 0;
 
     /* ===== 失联看门狗 ===== */
     uint32_t now = millis();
@@ -650,16 +688,55 @@ void loop() {
         drvDuty = thrCmd;
         drive_pwm(drvDuty);
 
-        /* 转向 P 闭环（归一化） */
-        if (fabsf(err) < deadband) {
-            steerOut = 0;
-        } else {
-            steerOut = kp * err;
-            if (steerOut >  smax) steerOut =  smax;
-            if (steerOut < -smax) steerOut = -smax;
-            /* 克服静摩擦 */
-            if (steerOut != 0 && fabsf(steerOut) < smin) {
-                steerOut = (steerOut > 0) ? smin : -smin;
+        /* 转向 PD 闭环（归一化 -100..100） */
+        {
+            uint32_t cnow = millis();
+            if (prevCtrlMs == 0) { prevNorm = norm; prevCtrlMs = cnow; }
+            float dt = (float)(cnow - prevCtrlMs) / 1000.0f;
+            if (dt < 0.001f) dt = 0.001f;
+            if (dt > 0.050f) dt = 0.050f;
+            float normVelRaw = (norm - prevNorm) / dt; /* 实际位置变化速度 %/s */
+            normVelFilt += 0.3f * (normVelRaw - normVelFilt); /* 低通，压电位器噪声 */
+            float normVel = normVelFilt;
+            prevNorm = norm;
+            prevCtrlMs = cnow;
+
+            if (fabsf(err) < deadband) {
+                steerOut = 0;
+                stallSinceMs = 0;
+                stallLocked = false;
+            } else if (stallLocked &&
+                       abs(normTgt - stallLockTgt) <= 2 &&
+                       ((err > 0) == (stallLockTgt - norm > 0))) {
+                /* 堵转锁定中且目标没明显变化：保持停转，不顶死 */
+                steerOut = 0;
+            } else {
+                stallLocked = false;
+                /* PD：P 管跟随，D 对实际速度刹车，防过冲 */
+                float u = kp * err - kd * normVel;
+                /* 静摩擦补偿：tanh 平滑加 smin，避免 0->smin 的硬跳变。
+                   用 /3 不用 /6：/6 时误差约 6 以内输出不到 smin=22% 推不动 */
+                u += smin * tanhf(err / 3.0f);
+                if (u > smax)  u =  smax;
+                if (u < -smax) u = -smax;
+                steerOut = u;
+
+                /* 堵转保护：输出不小但位置 700ms 几乎不动 -> 停转锁定 */
+                if (fabsf(steerOut) > smin * 0.8f) {
+                    if (stallSinceMs == 0) {
+                        stallSinceMs = cnow;
+                        stallNormRef = norm;
+                    } else if (cnow - stallSinceMs > 700) {
+                        if (fabsf(norm - stallNormRef) < 1.5f) {
+                            stallLocked = true;
+                            stallLockTgt = normTgt;
+                            steerOut = 0;
+                        }
+                        stallSinceMs = 0;
+                    }
+                } else {
+                    stallSinceMs = 0;
+                }
             }
         }
         steer_pwm(steerOut);
