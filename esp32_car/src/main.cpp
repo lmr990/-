@@ -38,6 +38,7 @@ static float   smax       = 65.0f;     /* 转向最大输出 % */
 static float   dmax       = 40.0f;     /* 驱动最大输出 % */
 static float   smin       = 22.0f;     /* 转向最小有效输出 %（克服静摩擦） */
 static int32_t targetLimit = 90;       /* 目标归一化限幅（不许到 ±100 标定极限） */
+static int8_t   steerDir = -1;         /* 转向输出方向：+1 正相，-1 反相（电机接线方向） */
 static uint32_t watchdogMs = 400;
 
 static uint8_t  mode     = 0;          /* 0=CALIB, 1=NORMAL */
@@ -131,9 +132,9 @@ static void steer_pwm(float duty) {
 
 /* ========== 标定保存 ========== */
 static bool calibValidateSave() {
-    /* 三个值都在 80..4015 */
-    if (calC < 80 || calC > 4015 || calL < 80 || calL > 4015 || calR < 80 || calR > 4015) {
-        calMsg = "拒绝：数值超出 80..4015（顶格或断线）";
+    /* 三个值都在 80..4092（4095 是 ADC 满量程，右端贴 3.3V 轨会饱和，属正常） */
+    if (calC < 80 || calC > 4092 || calL < 80 || calL > 4092 || calR < 80 || calR > 4092) {
+        calMsg = "拒绝：数值超出 80..4092（断线或低位异常）";
         return false;
     }
     /* 中位必须在左右两值之间（两种方向都算对） */
@@ -153,7 +154,11 @@ static bool calibValidateSave() {
     prefs.putInt("L", potL);
     prefs.putInt("C", potC);
     prefs.putInt("R", potR);
-    calMsg = "保存成功";
+    if (calR > 4060 || calL > 4060) {
+        calMsg = "保存成功（注意：该端接近满量程，末端分辨率下降）";
+    } else {
+        calMsg = "保存成功";
+    }
     return true;
 }
 
@@ -175,13 +180,13 @@ static void pushStatus() {
         "\"lastCmdMs\":%lu,\"potL\":%ld,\"potC\":%ld,\"potR\":%ld,"
         "\"calC\":%ld,\"calL\":%ld,\"calR\":%ld,\"calMsg\":\"%s\","
         "\"kp\":%.2f,\"kd\":%.3f,\"deadband\":%.1f,\"smax\":%.1f,\"dmax\":%.1f,"
-        "\"smin\":%.1f,\"watchdog\":%lu}",
+        "\"smin\":%.1f,\"watchdog\":%lu,\"steerDir\":%d}",
         (long)pot, (long)potRaw, norm, (long)normTgt, err,
         steerOut, drvDuty, mode, fault, (unsigned long)loopHz,
         (unsigned long)(millis() - lastCmdMs),
         (long)potL, (long)potC, (long)potR,
         (long)calC, (long)calL, (long)calR, calMsg.c_str(),
-        kp, kd, deadband, smax, dmax, smin, (unsigned long)watchdogMs);
+        kp, kd, deadband, smax, dmax, smin, (unsigned long)watchdogMs, (int)steerDir);
     wsServer.broadcastTXT(buf);
 }
 
@@ -267,6 +272,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
         v = getNumAfter(s, "\"dmax\":");       if (!isnan(v)) dmax     = clampf(v, 5.0f, 100.0f);
         v = getNumAfter(s, "\"smin\":");       if (!isnan(v)) smin     = clampf(v, 0.0f, 30.0f);
         v = getNumAfter(s, "\"watchdog\":");   if (!isnan(v)) watchdogMs = (uint32_t)clampf(v, 100.0f, 2000.0f);
+        v = getNumAfter(s, "\"steerDir\":");   if (!isnan(v)) steerDir  = (v < 0) ? -1 : 1;
         /* 存 Flash */
         prefs.putFloat("kp", kp);
         prefs.putFloat("kd", kd);
@@ -275,6 +281,7 @@ static void wsHandle(uint8_t *payload, size_t len) {
         prefs.putFloat("dm", dmax);
         prefs.putFloat("si", smin);
         prefs.putUInt("wd", (uint32_t)watchdogMs);
+        prefs.putChar("sdir", steerDir);
         return;
     }
 }
@@ -451,6 +458,7 @@ canvas{width:100%;height:64px;display:block}
   <div class="param"><span>转向输出上限 %</span><input id="p_smax" type="number"></div>
   <div class="param"><span>驱动输出上限 %</span><input id="p_dmax" type="number"></div>
   <div class="param"><span>转向最小输出 %</span><input id="p_smin" type="number"></div>
+  <div class="param"><span>转向方向（1 正 / -1 反）</span><input id="p_steerDir" type="number" step="2" min="-1" max="1"></div>
   <div class="param"><span>失联看门狗 ms</span><input id="p_watchdog" type="number" step="50"></div>
  </div>
  <div class="row"><button class="btn jog" data-s="-30" style="flex:1">转向左点动</button>
@@ -512,10 +520,10 @@ $('calReset').onclick=()=>{cal={C:-1,L:-1,R:-1};renderSteps()};
 $('calSave').onclick=()=>send({type:'calib_save'});
 renderSteps();
 
-['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(k=>{
+['kp','kd','deadband','smax','dmax','smin','watchdog','steerDir'].forEach(k=>{
  $('p_'+k).addEventListener('change',()=>{
   const o={type:'param'};
-  ['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(x=>o[x]=parseFloat($('p_'+x).value));
+  ['kp','kd','deadband','smax','dmax','smin','watchdog','steerDir'].forEach(x=>o[x]=parseFloat($('p_'+x).value));
   send(o);});});
 
 const hist=[];
@@ -539,7 +547,7 @@ function render(s){mode=s.mode;
   cal={C:s.calC,L:s.calL,R:s.calR};renderSteps();}
  $('calMsg').textContent=s.calMsg||'';
  if(!paramsLoaded){paramsLoaded=true;
-  ['kp','kd','deadband','smax','dmax','smin','watchdog'].forEach(k=>$('p_'+k).value=s[k]);}
+  ['kp','kd','deadband','smax','dmax','smin','watchdog','steerDir'].forEach(k=>$('p_'+k).value=s[k]);}
  hist.push(s.err);if(hist.length>90)hist.shift();
  const c=$('chart'),x=c.getContext('2d');
  x.clearRect(0,0,640,128);x.strokeStyle='#4a90d9';x.lineWidth=3;x.beginPath();
@@ -591,6 +599,8 @@ void setup() {
         prefs.putFloat("dm", dmax);
         prefs.putFloat("si", smin);
         prefs.putUInt("wd", watchdogMs);
+        steerDir = -1;
+        prefs.putChar("sdir", steerDir);
         prefs.putUChar("pv", 2);
     } else {
         kp         = prefs.getFloat("kp", 0.9f);
@@ -600,6 +610,8 @@ void setup() {
         dmax       = prefs.getFloat("dm", 40.0f);
         smin       = prefs.getFloat("si", 22.0f);
         watchdogMs = prefs.getUInt("wd", 400);
+        steerDir   = prefs.getChar("sdir", -1);
+        if (steerDir >= 0) steerDir = 1; else steerDir = -1;
     }
 
     /* WiFi AP */
@@ -655,8 +667,8 @@ void loop() {
 
     norm = potToNorm(pot);
 
-    /* 故障：只判真正的断线/顶格（电位器右极限接近满量程时不误伤） */
-    fault = (pot < 10 || pot > 4092) ? 1 : 0;
+    /* 故障：只判低位断线。高位 4095 是电位器右端贴 3.3V 轨的正常饱和，不能判故障 */
+    fault = (pot < 10) ? 1 : 0;
 
     /* ===== 失联看门狗 ===== */
     uint32_t now = millis();
@@ -739,7 +751,7 @@ void loop() {
                 }
             }
         }
-        steer_pwm(steerOut);
+        steer_pwm((float)steerDir * steerOut);   /* 方向参数：修正电机/电位器接线相反 */
     }
 
     /* ===== 循环频率统计 ===== */
